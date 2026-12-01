@@ -49,3 +49,24 @@ jobs:
             docs/index.html
             docs/latest.xlsx
           if-no-files-found: error
+      - name: Upload website for Pages
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: docs
+
+  deploy:
+    needs: refresh
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+      - name: Publish latest report
+        id: deployment
+        uses: actions/deploy-pages@v4
