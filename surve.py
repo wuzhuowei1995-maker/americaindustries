@@ -3,13 +3,14 @@
 # 5%终点组 / 3%终点组 / 1%终点组 / 观察组
 # ============================================================
 
-!pip -q install yfinance tqdm openpyxl pandas_market_calendars
 
 import yfinance as yf
 import pandas as pd
 import numpy as np
 import pandas_market_calendars as mcal
 import time
+from pathlib import Path
+from html import escape
 
 from tqdm.auto import tqdm
 from IPython.display import display
@@ -89,8 +90,8 @@ END_GROUP_3 = 3
 START_GROUP_1 = None
 END_GROUP_1 = 1
 
-# 收盘后等待15分钟，避免使用尚未更新完成的数据
-CLOSE_BUFFER_MINUTES = 15
+# 北京时间05:05对应纽约冬令时16:05；收盘缓冲5分钟
+CLOSE_BUFFER_MINUTES = 5
 
 # 是否生成Excel
 EXPORT_EXCEL = True
@@ -396,7 +397,7 @@ def download_history(ticker):
         if attempt < MAX_RETRIES - 1:
 
             time.sleep(
-                2 * (attempt + 1)
+                10 * (attempt + 1)
             )
 
     # 若有旧数据，仍输出历史计算结果
@@ -982,10 +983,8 @@ if EXPORT_EXCEL:
     from openpyxl.styles import PatternFill, Font
     from openpyxl.utils import get_column_letter
 
-    OUTPUT_FILE = (
-        f"美国ETF建仓监控_"
-        f"{LATEST_SESSION.date()}.xlsx"
-    )
+    OUTPUT_FILE = str(Path("docs") / "latest.xlsx")
+    Path("docs").mkdir(exist_ok=True)
 
     wb = Workbook()
 
@@ -1242,3 +1241,68 @@ if EXPORT_EXCEL:
         from google.colab import files
 
         files.download(OUTPUT_FILE)
+
+# ============================================================
+# 20. Fixed HTML and Markdown report for GitHub
+# ============================================================
+if df["_signal"].isin(["ERROR", "STALE"]).all():
+    raise RuntimeError("所有ETF数据均失败或未更新，保留上次成功发布的报告")
+
+out = Path("docs")
+out.mkdir(exist_ok=True)
+updated = pd.Timestamp.now(tz="Asia/Shanghai").strftime("%Y-%m-%d %H:%M:%S")
+table = df[DISPLAY_COLUMNS + ["_signal"]].copy()
+styled = (
+    table.style.apply(style_row, axis=1)
+    .format({
+        "复权收盘价": "{:.2f}", "MA250": "{:.3f}",
+        "MA250偏离率%": "{:.2f}", "历史百分位%": "{:.2f}"
+    }, na_rep="—", escape="html")
+    .hide(subset=["_signal"], axis="columns").hide(axis="index")
+    .set_uuid("etf")
+)
+actions_url = "https://github.com/wuzhuowei1995-maker/americaindustries/actions/workflows/refresh.yml"
+summary = (
+    f"目标交易日：{LATEST_SESSION.date()} ｜ 北京时间更新：{updated} ｜ "
+    f"红色：{len(red_df)} ｜ 黄色：{len(yellow_df)} ｜ "
+    f"未更新：{len(stale_df)} ｜ 失败：{len(error_df)}"
+)
+page = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>美国ETF每日建仓监控</title>
+<style>
+body{{font-family:system-ui,sans-serif;margin:24px;color:#243746;background:#fff}}
+h1{{font-size:24px}} a{{color:#245d96}} .scroll{{overflow-x:auto}}
+table{{border-collapse:collapse;font-size:14px;white-space:nowrap;width:100%}}
+th,td{{padding:8px 10px;border-bottom:1px solid #ddd;text-align:right}}
+th{{background:#243746;color:#fff;text-align:center;position:sticky;top:0}}
+td:first-child,td:nth-child(2){{text-align:left}}
+</style></head><body>
+<h1>美国ETF每日建仓监控</h1>
+<p>{escape(summary)}</p>
+<p><a href="latest.xlsx">下载Excel</a> · <a href="{actions_url}">手动刷新（GitHub Actions）</a></p>
+<p>黄色：建仓区；红色：建仓完成区；灰色：失败或数据未更新。观察组无信号。仅使用最新已收盘交易日。</p>
+<div class="scroll">{styled.to_html()}</div>
+</body></html>"""
+(out / "index.html").write_text(page, encoding="utf-8")
+# Render a compact table directly on the repository home page.
+headers = ["ETF", "行业", "最新交易日", "MA250偏离率%", "历史百分位%", "建仓规则", "建仓阶段"]
+lines = [
+    "# 美国ETF每日建仓监控", "", summary, "",
+    f"[手动刷新（Run workflow）]({actions_url}) · [下载最新Excel](docs/latest.xlsx) · [HTML报告源码](docs/index.html)",
+    "", "🟡 建仓区 · 🔴 建仓完成区 · ⚪ 未更新或失败", "",
+    "| " + " | ".join(headers) + " |",
+    "| " + " | ".join(["---"] * len(headers)) + " |"
+]
+for row in df.to_dict("records"):
+    def number(key):
+        v = row[key]
+        return "—" if pd.isna(v) else f"{v:.2f}"
+    mark = {"RED":"🔴 ", "YELLOW":"🟡 ", "ERROR":"⚪ ", "STALE":"⚪ "}.get(row["_signal"], "")
+    values = [row["ETF"], row["行业"], row["最新交易日"],
+              number("MA250偏离率%"), number("历史百分位%"),
+              row["建仓规则"], mark + row["建仓建议"]]
+    lines.append("| " + " | ".join(str(v).replace("|", "｜") for v in values) + " |")
+Path("README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+print("已生成固定HTML、Excel和仓库首页")
