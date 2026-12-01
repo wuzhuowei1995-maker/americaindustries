@@ -33,7 +33,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/index.html docs/latest.xlsx
+          git add README.md docs/index.html docs/latest.xlsx
           if git diff --cached --quiet; then
             echo "No report changes"
             exit 0
