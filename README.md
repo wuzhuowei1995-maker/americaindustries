@@ -1,8 +1,8 @@
 # 美国ETF每日建仓监控
 
-目标交易日：2026-12-02 ｜ 北京时间更新：2026-12-04 00:31:35 ｜ 红色：0 ｜ 黄色：4 ｜ 未更新：0 ｜ 失败：0
+目标交易日：2026-12-02 ｜ 北京时间更新：2026-12-04 00:35:12 ｜ 红色：0 ｜ 黄色：4 ｜ 未更新：0 ｜ 失败：0
 
-[手动刷新（Run workflow）](https://github.com/wuzhuowei1995-maker/americaindustries/actions/workflows/refresh.yml) · [下载最新Excel](docs/latest.xlsx) · [HTML报告源码](docs/index.html)
+[手动刷新（Run workflow）](https://github.com/wuzhuowei1995-maker/americaindustries/actions/workflows/refresh.yml) · [下载最新Excel](docs/latest.xlsx) · [HTML报告源码](docs/index.html) · [盘中参考网页](https://wuzhuowei1995-maker.github.io/americaindustries/intraday.html)
 
 🟡 建仓区 · 🔴 建仓完成区 · ⚪ 未更新或失败
 
