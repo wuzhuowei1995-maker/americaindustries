@@ -9,6 +9,8 @@ import pandas as pd
 import numpy as np
 import pandas_market_calendars as mcal
 import time
+import os
+import re
 from pathlib import Path
 from html import escape
 
@@ -78,6 +80,9 @@ MA_WINDOW = 250
 MIN_HISTORY = 250
 
 MAX_RETRIES = 3
+INTRADAY = os.getenv('MONITOR_MODE', 'close') == 'intraday'
+MANUAL = os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+QUOTE_MAX_AGE_MINUTES = 30
 
 # 建仓阈值
 START_GROUP_5 = 20
@@ -94,7 +99,7 @@ END_GROUP_1 = 1
 CLOSE_BUFFER_MINUTES = 5
 
 # 是否生成Excel
-EXPORT_EXCEL = True
+EXPORT_EXCEL = not INTRADAY
 
 # 是否自动下载Excel
 AUTO_DOWNLOAD = False
@@ -213,10 +218,45 @@ def get_latest_session():
 
 
 LATEST_SESSION = get_latest_session()
+REPORT_SESSION = LATEST_SESSION
+SESSION_OPEN = None
+SESSION_CLOSE = None
+
+if INTRADAY:
+    now = pd.Timestamp.now(tz="UTC")
+    today_ny = now.tz_convert("America/New_York").date()
+    schedule = mcal.get_calendar("NYSE").schedule(
+        start_date=today_ny, end_date=today_ny
+    )
+    if schedule.empty:
+        print("盘中监控：今日休市，跳过")
+        raise SystemExit(0)
+    SESSION_OPEN = schedule["market_open"].iloc[0]
+    SESSION_CLOSE = schedule["market_close"].iloc[0]
+    if not (SESSION_OPEN + pd.Timedelta(minutes=5) <= now < SESSION_CLOSE):
+        print("盘中监控：当前不在正常交易时段，跳过")
+        raise SystemExit(0)
+    REPORT_SESSION = pd.Timestamp(today_ny)
+else:
+    # 定时触发可能早到、延迟或重复；以实际已完成的NYSE交易日为准。
+    # 若该交易日32只数据已全部发布，则不重复下载或覆盖。
+    if os.getenv("GITHUB_EVENT_NAME") == "schedule":
+        readme = Path("README.md")
+        if readme.exists() and Path("docs/index.html").exists() and Path("docs/latest.xlsx").exists():
+            previous = readme.read_text(encoding="utf-8")
+            date_match = re.search(r"目标交易日：(\d{4}-\d{2}-\d{2})", previous)
+            rows = re.findall(r"^\|\s*([A-Z]+)\s*\|[^|]*\|\s*(\d{4}-\d{2}-\d{2})\s*\|", previous, re.M)
+            if (date_match and date_match.group(1) == str(LATEST_SESSION.date())
+                and "未更新：0" in previous and "失败：0" in previous
+                and len(rows) == len(universe)
+                and {symbol for symbol, _ in rows} == set(universe)
+                and all(date == str(LATEST_SESSION.date()) for _, date in rows)):
+                print("正式收盘报告已完整更新至", LATEST_SESSION.date(), "跳过重复刷新")
+                raise SystemExit(0)
 
 print(
     f"目标交易日："
-    f"{LATEST_SESSION.date()}"
+    f"{REPORT_SESSION.date()}（{'盘中参考' if INTRADAY else '正式收盘'}）"
 )
 
 # ============================================================
@@ -574,9 +614,42 @@ def describe_rule(start, end):
 # 10. 单只ETF分析
 # ============================================================
 
+def get_intraday_quote(ticker):
+    raw = yf.Ticker(ticker).history(
+        period="5d", interval="5m", prepost=False,
+        auto_adjust=True, actions=False, timeout=20
+    )
+    if raw.empty or "Close" not in raw:
+        raise ValueError("没有盘中5分钟行情")
+    quote = raw["Close"].dropna().sort_index()
+    if quote.index.tz is None:
+        quote.index = quote.index.tz_localize("America/New_York")
+    quote.index = quote.index.tz_convert("UTC")
+    now = pd.Timestamp.now(tz="UTC")
+    # 只取本交易日已完成的5分钟K线，不能用前一日或未完成K线。
+    ends = quote.index + pd.Timedelta(minutes=5)
+    quote = quote[(quote.index >= SESSION_OPEN) & (ends <= min(now, SESSION_CLOSE))]
+    if quote.empty:
+        raise ValueError("当前交易日尚无已完成的5分钟行情")
+    stamp = quote.index[-1] + pd.Timedelta(minutes=5)
+    price = float(quote.iloc[-1])
+    if not np.isfinite(price) or price <= 0:
+        raise ValueError("无效盘中价格")
+    if now - stamp > pd.Timedelta(minutes=QUOTE_MAX_AGE_MINUTES):
+        raise ValueError(f"盘中行情过旧：{stamp}")
+    return price, stamp
+
 def analyse_etf(ticker, config):
 
     close = download_history(ticker)
+    quote_time = None
+    if INTRADAY:
+        if close.index[-1] != LATEST_SESSION:
+            raise ValueError("前一交易日正式历史未更新，无法计算盘中参考值")
+        price, quote_time = get_intraday_quote(ticker)
+        close = close.copy()
+        close.loc[REPORT_SESSION] = price
+        close = close.sort_index()
 
     indicators = calculate_indicators(
         close
@@ -588,7 +661,7 @@ def analyse_etf(ticker, config):
 
     is_latest = (
         indicators["最新日期对象"]
-        == LATEST_SESSION
+        == REPORT_SESSION
     )
 
     advice, signal = get_signal(
@@ -661,6 +734,9 @@ def analyse_etf(ticker, config):
         "_order": config["order"]
     }
 
+    if INTRADAY:
+        row["行情时间（北京时间）"] = quote_time.tz_convert("Asia/Shanghai").strftime("%Y-%m-%d %H:%M")
+        row["状态"] = "盘中参考"
     return row
 
 
@@ -747,6 +823,8 @@ for ticker, config in tqdm(
     time.sleep(0.2)
 
 df = pd.DataFrame(results)
+if INTRADAY and '行情时间（北京时间）' not in df.columns:
+    df['行情时间（北京时间）'] = None
 
 failed_df = pd.DataFrame(
     failed,
@@ -804,6 +882,10 @@ DISPLAY_COLUMNS = [
     "建仓建议",
     "状态"
 ]
+
+
+if INTRADAY:
+    DISPLAY_COLUMNS.insert(3, "行情时间（北京时间）")
 
 
 def style_row(row):
@@ -910,7 +992,7 @@ print("\n" + "=" * 70)
 print("美国ETF每日建仓监控")
 print("=" * 70)
 
-print(f"目标交易日：{LATEST_SESSION.date()}")
+print(f"目标交易日：{REPORT_SESSION.date()}")
 print(f"监控总数量：{len(universe)}")
 
 print(f"🔴 建仓完成区：{len(red_df)}只")
@@ -971,6 +1053,13 @@ if not failed_df.empty:
     print("=" * 70)
 
     display(failed_df)
+
+# 正式收盘报告必须全部32只数据与目标日期一致。
+# 任一只失败都不覆盖上一次完整报告，等待下一次调度补救。
+if not INTRADAY:
+    invalid = df[df["_signal"].isin(["ERROR", "STALE"]) | (df["最新交易日"] != str(LATEST_SESSION.date()))]
+    if len(df) != len(universe) or not invalid.empty:
+        raise RuntimeError(f"正式报告未完整更新至 {LATEST_SESSION.date()}；失败或未更新：{invalid['ETF'].tolist()}。保留上次完整报告。")
 
 # ============================================================
 # 19. 导出Excel
@@ -1263,14 +1352,58 @@ styled = (
 )
 actions_url = "https://github.com/wuzhuowei1995-maker/americaindustries/actions/workflows/refresh.yml"
 summary = (
-    f"目标交易日：{LATEST_SESSION.date()} ｜ 北京时间更新：{updated} ｜ "
+    f"目标交易日：{REPORT_SESSION.date()} ｜ 北京时间更新：{updated} ｜ "
     f"红色：{len(red_df)} ｜ 黄色：{len(yellow_df)} ｜ "
     f"未更新：{len(stale_df)} ｜ 失败：{len(error_df)}"
 )
+report_title = "美国ETF盘中参考（非收盘）" if INTRADAY else "美国ETF每日建仓监控"
+nav = (
+    '<a href="index.html?mode=close">正式收盘报告</a> · <a href="latest.xlsx">下载正式收盘Excel</a>'
+    if INTRADAY else '<a href="intraday.html">盘中参考（每30分钟计划刷新）</a> · <a href="latest.xlsx">下载Excel</a>'
+)
+note = (
+    "盘中参考：仅使用当前交易日已完成5分钟K线，行情可能延迟；以各ETF行情时间为准，不替代正式收盘结果。"
+    if INTRADAY else "正式收盘报告：全部32只ETF必须匹配最新已收盘交易日。"
+)
+# 盘中页面显示过期警告；固定首页只在盘中报告新鲜时自动跳转。
+# 显式选择正式收盘（?mode=close）始终显示收盘表。
+if INTRADAY:
+    stamp_ms = int(pd.Timestamp.now(tz="UTC").timestamp() * 1000)
+    close_ms = int(SESSION_CLOSE.timestamp() * 1000)
+    extra_head = f'<meta name="intraday-generated" content="{stamp_ms}"><meta name="intraday-close" content="{close_ms}">'
+    extra_script = f"""<script>
+function checkAge() {{
+  const stale = Date.now() >= {close_ms} || Date.now() - {stamp_ms} > 45*60000;
+  document.getElementById('age-warning').hidden = !stale;
+}}
+checkAge(); setInterval(checkAge,60000);
+document.addEventListener('visibilitychange',()=>{{if(!document.hidden)checkAge();}});
+</script>"""
+    extra_body = '<p id="age-warning" hidden style="color:#a52a2a;font-weight:bold">盘中快照已过期或已收盘，请查看正式收盘报告。</p>'
+else:
+    extra_head = ''
+    extra_body = ''
+    extra_script = """<script>
+(async () => {
+  if (new URLSearchParams(location.search).get('mode') === 'close') return;
+  try {
+    const response = await fetch('intraday.html?t='+Date.now(), {cache:'no-store'});
+    if (!response.ok) return;
+    const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const generated = Number(doc.querySelector('meta[name="intraday-generated"]')?.content);
+    const close = Number(doc.querySelector('meta[name="intraday-close"]')?.content);
+    const now = Date.now();
+    if (generated > 0 && now >= generated && now-generated <= 45*60000 && now < close) {
+      location.replace('intraday.html?t='+now);
+    }
+  } catch (_) {}
+})();
+</script>"""
 page = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>美国ETF每日建仓监控</title>
+<title>{report_title}</title>
+{extra_head}
 <style>
 body{{font-family:system-ui,sans-serif;margin:24px;color:#243746;background:#fff}}
 h1{{font-size:24px}} a{{color:#245d96}} .scroll{{overflow-x:auto}}
@@ -1279,18 +1412,24 @@ th,td{{padding:8px 10px;border-bottom:1px solid #ddd;text-align:right}}
 th{{background:#243746;color:#fff;text-align:center;position:sticky;top:0}}
 td:first-child,td:nth-child(2){{text-align:left}}
 </style></head><body>
-<h1>美国ETF每日建仓监控</h1>
+<h1>{report_title}</h1>
 <p>{escape(summary)}</p>
-<p><a href="latest.xlsx">下载Excel</a> · <a href="{actions_url}">手动刷新（GitHub Actions）</a></p>
-<p>黄色：建仓区；红色：建仓完成区；灰色：失败或数据未更新。观察组无信号。仅使用最新已收盘交易日。</p>
+<p>{nav} · <a href="{actions_url}">手动刷新（GitHub Actions）</a></p>
+<p>{note}</p>
+{extra_body}
+<p>黄色：建仓区；红色：建仓完成区；灰色：失败或数据未更新。观察组无信号。</p>
 <div class="scroll">{styled.to_html()}</div>
+{extra_script}
 </body></html>"""
-(out / "index.html").write_text(page, encoding="utf-8")
+(out / ("intraday.html" if INTRADAY else "index.html")).write_text(page, encoding="utf-8")
+if INTRADAY:
+    print("已生成独立盘中参考网页；未覆盖正式收盘报告")
+    raise SystemExit(0)
 # Render a compact table directly on the repository home page.
 headers = ["ETF", "行业", "最新交易日", "MA250偏离率%", "历史百分位%", "建仓规则", "建仓阶段"]
 lines = [
     "# 美国ETF每日建仓监控", "", summary, "",
-    f"[手动刷新（Run workflow）]({actions_url}) · [下载最新Excel](docs/latest.xlsx) · [HTML报告源码](docs/index.html)",
+    f"[手动刷新（Run workflow）]({actions_url}) · [下载最新Excel](docs/latest.xlsx) · [HTML报告源码](docs/index.html) · [盘中参考网页](https://wuzhuowei1995-maker.github.io/americaindustries/intraday.html)",
     "", "🟡 建仓区 · 🔴 建仓完成区 · ⚪ 未更新或失败", "",
     "| " + " | ".join(headers) + " |",
     "| " + " | ".join(["---"] * len(headers)) + " |"
